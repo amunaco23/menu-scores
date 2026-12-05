@@ -5,8 +5,9 @@ import MenuScoresCore
 struct Diagnostic {
     static func main() async {
         let service = ESPNService()
-        let games = await service.games(for: TrackedTeam.defaults)
-        guard let game = games.first else {
+        let snapshot = await service.snapshot(for: TrackedTeam.defaults, liveInterval: 15, force: true)
+        print("NEXT_CHECK=\(snapshot.nextRefresh.formatted(date: .omitted, time: .standard)) (in \(Int(snapshot.nextRefresh.timeIntervalSinceNow))s)")
+        guard let game = snapshot.games.first else {
             print("NO_GAME")
             return
         }

@@ -18,8 +18,9 @@ struct SettingsView: View {
                             get: { model.preferences.enabledTeamIDs.contains(team.id) },
                             set: { model.setEnabled($0, teamID: team.id) }
                         )) {
-                            HStack {
+                            HStack(spacing: 8) {
                                 Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary)
+                                TeamLogo(team: team, model: model)
                                 Text(team.name)
                             }
                         }
@@ -74,26 +75,54 @@ struct SettingsView: View {
             }
 
             Form {
-                Picker("Refresh scores", selection: $model.preferences.refreshSeconds) {
+                Picker("Live refresh", selection: $model.preferences.refreshSeconds) {
+                    Text("Every 10 seconds").tag(10)
                     Text("Every 15 seconds").tag(15)
                     Text("Every 30 seconds").tag(30)
                     Text("Every 60 seconds").tag(60)
                 }
+                Text("Only teams with a game on are refreshed this often. Off days use almost no network.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle("Show compact game state", isOn: $model.preferences.showGameState)
                 Toggle("Launch at login", isOn: $model.preferences.launchAtLogin)
             }
 
             HStack {
-                if let updated = model.lastUpdated {
-                    Text("Updated \(updated, style: .relative) ago").font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    if let updated = model.lastUpdated {
+                        Text("Updated \(updated, style: .relative) ago")
+                    }
+                    Text(model.version)
                 }
+                .font(.caption)
+                .foregroundStyle(.secondary)
                 Spacer()
-                Button("Refresh Now") { Task { await model.refresh() } }
+                Button("Refresh Now") { Task { await model.refresh(force: true) } }
                 Button("Quit Menu Scores") { NSApplication.shared.terminate(nil) }
             }
         }
         .padding(22)
-        .frame(width: 540, height: 820)
+        .frame(width: 540, height: 850)
+    }
+}
+
+private struct TeamLogo: View {
+    let team: TrackedTeam
+    let model: AppModel
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var image: NSImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
+            } else {
+                Color.clear
+            }
+        }
+        .frame(width: 22, height: 22)
+        .task(id: colorScheme) { image = await model.logo(for: team, dark: colorScheme == .dark) }
     }
 }
 

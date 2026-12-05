@@ -1,112 +1,212 @@
 import Foundation
 
+public struct ScoreSnapshot: Sendable {
+    public let games: [DisplayGame]
+    public let nextRefresh: Date
+}
+
+/// Tracks each team with two cheap requests instead of polling whole-league scoreboards:
+/// the team endpoint (~20 KB) discovers the next game, and the single-event endpoint (~20 KB)
+/// follows that game. Each team is fetched only when its own schedule says something can change.
 public actor ESPNService {
+    private struct TeamState {
+        var eventID: String?
+        var event: ESPNEvent?
+        var lingeringFinal: ESPNEvent?
+        var nextDiscovery: Date = .distantPast
+        var nextEventFetch: Date = .distantPast
+        var lastEventFetch: Date = .distantPast
+        var failures = 0
+    }
+
+    public static let pregameWindow: TimeInterval = 15 * 60
+    public static let finalDisplayWindow: TimeInterval = 60 * 60
+    private static let pregameGrace: TimeInterval = 30 * 60
+    private static let discoveryInterval: TimeInterval = 30 * 60
+    private static let distantGameDiscoveryInterval: TimeInterval = 3 * 60 * 60
+    private static let maxBackoff: TimeInterval = 5 * 60
+    private static let maxSleep: TimeInterval = 30 * 60
+    private static let base = "https://site.api.espn.com/apis/site/v2/sports"
+
     private let session: URLSession
     private let decoder: JSONDecoder
-    private var observedFinals: [String: Date]
-    private let observedFinalsKey = "MenuScoresObservedFinals"
+    private var states: [String: TeamState] = [:]
+    private var endTimes: [String: Date]
+    private var seenLive: Set<String> = []
+    private var logoURLs: [String: URL] = [:]
+    private let endTimesKey = "MenuScoresObservedFinals"
 
-    public init(session: URLSession = .shared) {
+    public init(session: URLSession = ESPNService.makeSession()) {
         self.session = session
         self.decoder = JSONDecoder()
-        if let stored = UserDefaults.standard.dictionary(forKey: observedFinalsKey) as? [String: Double] {
-            self.observedFinals = stored.mapValues { Date(timeIntervalSince1970: $0) }
-        } else {
-            self.observedFinals = [:]
-        }
         self.decoder.dateDecodingStrategy = .custom { decoder in
             let container = try decoder.singleValueContainer()
             let value = try container.decode(String.self)
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone(secondsFromGMT: 0)
-            formatter.dateFormat = value.contains(".") ? "yyyy-MM-dd'T'HH:mm:ss.SSSX" : "yyyy-MM-dd'T'HH:mmX"
-            if let date = formatter.date(from: value) { return date }
+            if let date = Self.parseESPNDate(value) { return date }
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid ESPN date: \(value)")
         }
+        let stored = UserDefaults.standard.dictionary(forKey: endTimesKey) as? [String: Double] ?? [:]
+        self.endTimes = stored.mapValues { Date(timeIntervalSince1970: $0) }
+    }
+
+    public static func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 20
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: config)
+    }
+
+    /// Updates only the teams that are due (or all of them when `force` is set) and returns the
+    /// games to display plus the earliest moment anything could change.
+    public func snapshot(for teams: [TrackedTeam], liveInterval: TimeInterval, force: Bool = false, now: Date = Date()) async -> ScoreSnapshot {
+        await withTaskGroup(of: Void.self) { group in
+            for team in teams {
+                group.addTask { await self.update(team, liveInterval: liveInterval, force: force, now: now) }
+            }
+        }
+
+        var games: [DisplayGame] = []
+        var wake = now.addingTimeInterval(Self.maxSleep)
+        for (priority, team) in teams.enumerated() {
+            guard let state = states[team.id] else { continue }
+            wake = min(wake, state.nextDiscovery)
+            if state.eventID != nil { wake = min(wake, state.nextEventFetch) }
+            var teamGames: [DisplayGame] = []
+            for event in [state.event, state.lingeringFinal].compactMap({ $0 }) {
+                guard let (game, expiry) = await displayGame(event: event, tracked: team, priority: priority, now: now) else { continue }
+                teamGames.append(game)
+                if let expiry { wake = min(wake, expiry) }
+            }
+            if let best = teamGames.min(by: { $0.phase.rawValue < $1.phase.rawValue }) { games.append(best) }
+        }
+        games.sort {
+            if $0.phase.rawValue != $1.phase.rawValue { return $0.phase.rawValue < $1.phase.rawValue }
+            return $0.priority < $1.priority
+        }
+        return ScoreSnapshot(games: games, nextRefresh: max(wake, now.addingTimeInterval(1)))
     }
 
     public func games(for teams: [TrackedTeam], now: Date = Date()) async -> [DisplayGame] {
-        await withTaskGroup(of: DisplayGame?.self) { group in
-            for (priority, team) in teams.enumerated() {
-                group.addTask { await self.game(for: team, priority: priority, now: now) }
-            }
-            var games: [DisplayGame] = []
-            for await game in group {
-                if let game { games.append(game) }
-            }
-            return games.sorted {
-                if $0.phase.rawValue != $1.phase.rawValue { return $0.phase.rawValue < $1.phase.rawValue }
-                return $0.priority < $1.priority
-            }
-        }
+        await snapshot(for: teams, liveInterval: 15, force: true, now: now).games
     }
 
     public func preferredLogoURL(sport: String, league: String, teamID: String, fallback: URL?) async -> URL? {
-        guard let url = URL(string: "https://site.api.espn.com/apis/site/v2/sports/\(sport)/\(league)/teams/\(teamID)") else { return fallback }
+        let key = "\(league)-\(teamID)"
+        if let cached = logoURLs[key] { return cached }
+        guard let url = URL(string: "\(Self.base)/\(sport)/\(league)/teams/\(teamID)") else { return fallback }
         do {
-            let (data, response) = try await session.data(from: url)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return fallback }
-            let logos = try decoder.decode(TeamResponse.self, from: data).team.logos ?? []
-            return logos.first(where: { $0.rel.contains("dark") && $0.rel.contains("scoreboard") })?.href
+            let logos = try await fetch(TeamResponse.self, from: url).team.logos ?? []
+            let resolved = logos.first(where: { $0.rel.contains("dark") && $0.rel.contains("scoreboard") })?.href
                 ?? logos.first(where: { $0.rel.contains("dark") })?.href
                 ?? logos.first(where: { $0.rel.contains("scoreboard") })?.href
                 ?? logos.first?.href
-                ?? fallback
+            if let resolved { logoURLs[key] = resolved }
+            return resolved ?? fallback
         } catch {
             return fallback
         }
     }
 
-    private func game(for tracked: TrackedTeam, priority: Int, now: Date) async -> DisplayGame? {
-        let day = Self.dayFormatter.string(from: now)
-        guard let url = URL(string: "https://site.api.espn.com/apis/site/v2/sports/\(tracked.sport)/\(tracked.league)/scoreboard?dates=\(day)&limit=100") else { return nil }
-        do {
-            let (data, response) = try await session.data(from: url)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-            let events = try decoder.decode(ScoreboardResponse.self, from: data).events
-            var games: [DisplayGame] = []
-            for event in events {
-                if let game = await displayGame(event: event, tracked: tracked, priority: priority, now: now) {
-                    games.append(game)
+    // MARK: - Scheduling
+
+    private func update(_ team: TrackedTeam, liveInterval: TimeInterval, force: Bool, now: Date) async {
+        var state = states[team.id] ?? TeamState()
+
+        if force || now >= state.nextDiscovery {
+            do {
+                let next = try await discoverNextEvent(for: team)
+                if let next, next.id != state.eventID {
+                    if let current = state.event, current.status.type.completed { state.lingeringFinal = current }
+                    state.eventID = next.id
+                    state.event = nil
+                    state.nextEventFetch = .distantPast
                 }
+                let untilGame = next.map { $0.date.timeIntervalSince(now) } ?? .infinity
+                state.nextDiscovery = now.addingTimeInterval(untilGame > 24 * 60 * 60 ? Self.distantGameDiscoveryInterval : Self.discoveryInterval)
+                state.failures = 0
+            } catch {
+                state.failures += 1
+                state.nextDiscovery = now.addingTimeInterval(backoff(failures: state.failures, liveInterval: liveInterval))
             }
-            return games.sorted { $0.phase.rawValue < $1.phase.rawValue }.first
-        } catch {
-            #if DEBUG
-            print("Menu Scores scoreboard error (\(tracked.league)): \(error)")
-            #endif
-            return nil
+        }
+
+        if let event = state.event, event.status.type.state == "in" {
+            state.nextEventFetch = min(state.nextEventFetch, state.lastEventFetch.addingTimeInterval(liveInterval))
+        }
+
+        if let eventID = state.eventID, force || now >= state.nextEventFetch {
+            do {
+                let event = try await fetchEvent(id: eventID, for: team)
+                if event.status.type.state == "in" { seenLive.insert(event.id) }
+                if event.status.type.completed && seenLive.contains(event.id) && endTimes[event.id] == nil {
+                    recordEndTime(now, for: event.id, now: now)
+                }
+                state.event = event
+                state.lastEventFetch = now
+                state.nextEventFetch = nextEventFetch(for: event, liveInterval: liveInterval, now: now)
+                if event.status.type.completed { state.nextDiscovery = min(state.nextDiscovery, now.addingTimeInterval(20 * 60)) }
+                state.failures = 0
+            } catch {
+                state.failures += 1
+                state.nextEventFetch = now.addingTimeInterval(backoff(failures: state.failures, liveInterval: liveInterval))
+            }
+        }
+
+        if let lingering = state.lingeringFinal, now.timeIntervalSince(lingering.date) > 12 * 60 * 60 {
+            state.lingeringFinal = nil
+        }
+        states[team.id] = state
+    }
+
+    private func nextEventFetch(for event: ESPNEvent, liveInterval: TimeInterval, now: Date) -> Date {
+        switch event.status.type.state {
+        case "in":
+            return now.addingTimeInterval(liveInterval)
+        case "pre":
+            let windowStart = event.date.addingTimeInterval(-Self.pregameWindow)
+            if now < windowStart { return windowStart }
+            // Past start but not live yet (a late flip on ESPN's side or a delay): keep watching, then ease off.
+            return now.addingTimeInterval(now.timeIntervalSince(event.date) > 3 * 60 * 60 ? 15 * 60 : liveInterval)
+        default:
+            // Final or postponed: the score won't change, so stop polling. Discovery moves on to the next game.
+            return .distantFuture
         }
     }
 
-    private func displayGame(event: ESPNEvent, tracked: TrackedTeam, priority: Int, now: Date) async -> DisplayGame? {
+    private func backoff(failures: Int, liveInterval: TimeInterval) -> TimeInterval {
+        min(liveInterval * pow(2, Double(min(failures, 8))), Self.maxBackoff)
+    }
+
+    // MARK: - Display rules
+
+    private func displayGame(event: ESPNEvent, tracked: TrackedTeam, priority: Int, now: Date) async -> (DisplayGame, Date?)? {
         guard let competition = event.competitions.first,
               let away = competition.competitors.first(where: { $0.homeAway == "away" }),
-              let home = competition.competitors.first(where: { $0.homeAway == "home" }) else { return nil }
-        let competitors = [away, home]
-        let isTracked = competitors.contains {
-            if let id = tracked.espnTeamID { return $0.team.id == id }
-            return $0.team.displayName.localizedCaseInsensitiveContains(tracked.name.replacingOccurrences(of: "Detroit ", with: ""))
-                || $0.team.displayName == tracked.name
-        }
-        guard isTracked else { return nil }
+              let home = competition.competitors.first(where: { $0.homeAway == "home" }),
+              away.team.id == tracked.espnTeamID || home.team.id == tracked.espnTeamID else { return nil }
 
         let phase: GamePhase
+        var expiry: Date?
         if event.status.type.state == "in" {
             phase = .live
         } else if event.status.type.completed {
-            let endedAt = await actualEndTime(eventID: event.id, sport: tracked.sport, league: tracked.league)
-                ?? firstObservedFinal(eventID: event.id, now: now)
-            guard now.timeIntervalSince(endedAt) <= 60 * 60 else { return nil }
+            let endedAt = await endTime(for: event, tracked: tracked, now: now)
+            let hideAt = endedAt.addingTimeInterval(Self.finalDisplayWindow)
+            guard now < hideAt else { return nil }
             phase = .final
-        } else {
+            expiry = hideAt
+        } else if event.status.type.state == "pre" {
             let untilStart = event.date.timeIntervalSince(now)
-            guard untilStart >= -120 && untilStart <= 15 * 60 else { return nil }
+            guard untilStart <= Self.pregameWindow, untilStart >= -Self.pregameGrace else { return nil }
             phase = .pregame
+            expiry = event.date.addingTimeInterval(Self.pregameGrace)
+        } else {
+            return nil
         }
 
-        return DisplayGame(
+        let game = DisplayGame(
             id: event.id,
             trackedTeamID: tracked.id,
             priority: priority,
@@ -117,41 +217,70 @@ public actor ESPNService {
             home: home,
             compactState: Self.compactState(sport: tracked.sport, league: tracked.league, status: event.status, phase: phase)
         )
+        return (game, expiry)
     }
 
-    private func firstObservedFinal(eventID: String, now: Date) -> Date {
-        if let stored = observedFinals[eventID] { return stored }
-        observedFinals[eventID] = now
-        let encoded = observedFinals.mapValues(\.timeIntervalSince1970)
-        UserDefaults.standard.set(encoded, forKey: observedFinalsKey)
-        return now
+    /// When the game ended. Watched games record this as they finish; for games that finished
+    /// while the app wasn't running, the (large) summary is fetched once and the answer is kept.
+    private func endTime(for event: ESPNEvent, tracked: TrackedTeam, now: Date) async -> Date {
+        if let stored = endTimes[event.id] { return stored }
+        if now.timeIntervalSince(event.date) > 8 * 60 * 60 { return event.date }
+        let ended = await actualEndTime(eventID: event.id, sport: tracked.sport, league: tracked.league) ?? now
+        recordEndTime(ended, for: event.id, now: now)
+        return ended
+    }
+
+    private func recordEndTime(_ date: Date, for eventID: String, now: Date) {
+        endTimes[eventID] = date
+        endTimes = endTimes.filter { now.timeIntervalSince($0.value) < 3 * 24 * 60 * 60 }
+        UserDefaults.standard.set(endTimes.mapValues(\.timeIntervalSince1970), forKey: endTimesKey)
+    }
+
+    // MARK: - Networking
+
+    private func discoverNextEvent(for team: TrackedTeam) async throws -> ScheduledEvent? {
+        guard let url = URL(string: "\(Self.base)/\(team.sport)/\(team.league)/teams/\(team.espnTeamID)") else { return nil }
+        return try await fetch(TeamScheduleResponse.self, from: url).team.nextEvent?.first
+    }
+
+    private func fetchEvent(id: String, for team: TrackedTeam) async throws -> ESPNEvent {
+        guard let url = URL(string: "\(Self.base)/\(team.sport)/\(team.league)/scoreboard/\(id)") else { throw URLError(.badURL) }
+        return try await fetch(ESPNEvent.self, from: url)
+    }
+
+    private func fetch<T: Decodable>(_ type: T.Type, from url: URL) async throws -> T {
+        let (data, response) = try await session.data(from: url)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return try decoder.decode(T.self, from: data)
     }
 
     private func actualEndTime(eventID: String, sport: String, league: String) async -> Date? {
-        guard let url = URL(string: "https://site.api.espn.com/apis/site/v2/sports/\(sport)/\(league)/summary?event=\(eventID)") else { return nil }
+        guard let url = URL(string: "\(Self.base)/\(sport)/\(league)/summary?event=\(eventID)") else { return nil }
         do {
             let (data, response) = try await session.data(from: url)
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-            var timestamps: [Date] = []
-            if let plays = root["plays"] { collectWallclocks(in: plays, into: &timestamps) }
-            if let drives = root["drives"] { collectWallclocks(in: drives, into: &timestamps) }
-            return timestamps.max()
+            var latest: Date?
+            if let plays = root["plays"] { collectWallclocks(in: plays, latest: &latest) }
+            if let drives = root["drives"] { collectWallclocks(in: drives, latest: &latest) }
+            return latest
         } catch {
             return nil
         }
     }
 
-    private func collectWallclocks(in value: Any, into dates: inout [Date]) {
+    private func collectWallclocks(in value: Any, latest: inout Date?) {
         if let dictionary = value as? [String: Any] {
             if let wallclock = dictionary["wallclock"] as? String, let date = Self.parseESPNDate(wallclock) {
-                dates.append(date)
+                latest = max(latest ?? date, date)
             }
-            for nested in dictionary.values { collectWallclocks(in: nested, into: &dates) }
+            for nested in dictionary.values { collectWallclocks(in: nested, latest: &latest) }
         } else if let array = value as? [Any] {
-            for nested in array { collectWallclocks(in: nested, into: &dates) }
+            for nested in array { collectWallclocks(in: nested, latest: &latest) }
         }
     }
+
+    // MARK: - Formatting
 
     public static func compactState(sport: String, league: String, status: ESPNStatus, phase: GamePhase) -> String {
         if phase == .final { return "F" }
@@ -172,7 +301,7 @@ public actor ESPNService {
             return status.period == 3 ? "OT" : "\(status.period - 2)OT"
         }
         if sport == "hockey" {
-            if status.period <= 3 { return ["1st", "2nd", "3rd"][status.period - 1] }
+            if status.period <= 3 { return ["1st", "2nd", "3rd"][max(status.period, 1) - 1] }
             return status.period == 4 ? "OT" : "SO"
         }
         if sport == "football" || league == "nba" {
@@ -181,19 +310,20 @@ public actor ESPNService {
         return status.type.shortDetail
     }
 
-    private static let dayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "America/Detroit")
-        formatter.dateFormat = "yyyyMMdd"
-        return formatter
-    }()
+    private static let minuteFormatter = makeFormatter("yyyy-MM-dd'T'HH:mmX")
+    private static let secondFormatter = makeFormatter("yyyy-MM-dd'T'HH:mm:ssX")
+    private static let fractionalFormatter = makeFormatter("yyyy-MM-dd'T'HH:mm:ss.SSSX")
 
-    private static func parseESPNDate(_ value: String) -> Date? {
+    private static func makeFormatter(_ format: String) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = value.contains(".") ? "yyyy-MM-dd'T'HH:mm:ss.SSSX" : "yyyy-MM-dd'T'HH:mm:ssX"
-        return formatter.date(from: value)
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    private static func parseESPNDate(_ value: String) -> Date? {
+        if value.contains(".") { return fractionalFormatter.date(from: value) }
+        return secondFormatter.date(from: value) ?? minuteFormatter.date(from: value)
     }
 }

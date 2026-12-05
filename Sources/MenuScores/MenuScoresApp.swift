@@ -29,10 +29,13 @@ final class MenuScoresApp: NSObject, NSApplicationDelegate {
         statusItem.button?.action = #selector(openSettings)
         statusItem.button?.sendAction(on: [.leftMouseUp])
 
-        Publishers.CombineLatest4(model.$currentGame, model.$awayLogo, model.$homeLogo, model.$preferences)
+        let appearance = model.$preferences.removeDuplicates {
+            $0.scoreLayout == $1.scoreLayout && $0.showGameState == $1.showGameState && $0.scoreAnimation == $1.scoreAnimation
+        }
+        Publishers.CombineLatest(model.$display.removeDuplicates(), appearance)
             .receive(on: RunLoop.main)
-            .sink { [weak self] game, away, home, preferences in
-                self?.updateStatus(game: game, away: away, home: home, preferences: preferences)
+            .sink { [weak self] display, preferences in
+                self?.updateStatus(game: display?.game, away: display?.awayLogo, home: display?.homeLogo, preferences: preferences)
             }
             .store(in: &cancellables)
 

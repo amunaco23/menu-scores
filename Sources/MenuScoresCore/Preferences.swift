@@ -32,7 +32,7 @@ public enum ScoreAnimationStyle: String, Codable, CaseIterable, Identifiable, Se
     }
 }
 
-public struct AppPreferences: Codable, Sendable {
+public struct AppPreferences: Codable, Equatable, Sendable {
     public var orderedTeamIDs: [String]
     public var enabledTeamIDs: Set<String>
     public var refreshSeconds: Int
@@ -44,7 +44,7 @@ public struct AppPreferences: Codable, Sendable {
     public static let defaults = AppPreferences(
         orderedTeamIDs: TrackedTeam.defaults.map(\.id),
         enabledTeamIDs: Set(TrackedTeam.defaults.map(\.id)),
-        refreshSeconds: 30,
+        refreshSeconds: 15,
         showGameState: true,
         launchAtLogin: true,
         scoreLayout: .cleanBookends,

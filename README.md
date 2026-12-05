@@ -6,6 +6,8 @@ Menu Scores is a lightweight, native macOS menu-bar app that keeps you on top of
 
 Built entirely in Swift with AppKit and SwiftUI for macOS Tahoe.
 
+**[⬇ Download the latest release](https://github.com/amunaco23/menu-scores/releases/latest)** · macOS 26+ · Apple silicon
+
 ---
 
 ## Why Menu Scores
@@ -15,6 +17,7 @@ Most score apps want your attention. Menu Scores is designed to need none of it:
 - **Invisible until it matters.** No icon cluttering your menu bar on off days. The scoreboard appears 15 minutes before first pitch, puck drop, or kickoff, and disappears about an hour after the final.
 - **One glance, full picture.** Team logos, live score, and the period, quarter, or inning in a single compact strip.
 - **Your priorities, not ours.** When several teams play at once, the app shows a live game before a final and a final before a pregame, and breaks ties using the team order you choose.
+- **Fast when it counts, idle when it doesn't.** Live games refresh as often as every 10 seconds. On off days the app makes only a few tiny requests an hour.
 
 ## Features
 
@@ -33,8 +36,20 @@ Most score apps want your attention. Menu Scores is designed to need none of it:
 
 ### Smart game lifecycle
 - **Pregame** — shows the matchup 15 minutes before start time
-- **Live** — refreshes automatically every 15, 30, or 60 seconds
-- **Final** — keeps the final score up for roughly an hour, measured from the game's actual last play when that data is available
+- **Live** — refreshes automatically every 10, 15, 30, or 60 seconds
+- **Final** — keeps the final score up for exactly an hour after the game ends, then disappears on its own
+
+### Adaptive refresh engine
+Instead of downloading every league's full scoreboard on a fixed timer, Menu Scores follows each team on its own schedule:
+
+| Team's situation | What the app does |
+| --- | --- |
+| Game live or about to start | Polls that one game at your live refresh rate (~20 KB per check) |
+| Next game later today | Sleeps until 15 minutes before first pitch, puck drop, or tip-off |
+| Game over | Stops polling that game entirely |
+| No game soon | Checks the schedule every 30 minutes to 3 hours |
+
+It also pauses while your Mac sleeps and catches up right away on wake. It reconnects instantly when Wi-Fi returns, and backs off on its own if the score service has a hiccup. Games that run past midnight stay on screen until they end.
 
 ### Score-change animations
 Know the moment someone scores, even out of the corner of your eye. Choose one of three styles:
@@ -53,10 +68,11 @@ Basketball is deliberately excluded. Scores change too often for an animation to
 
 ### Thoughtful settings
 Click the scoreboard to open Settings:
-- Turn teams on or off, and drag to reorder their priority
+- Turn teams on or off, and drag to reorder their priority, each shown with its team logo
 - Live previews of every layout and animation
 - Refresh interval, compact game state toggle, and **Launch at Login**
 - One-click **Refresh Now**
+- The installed version, shown in the corner
 
 ## Teams
 
@@ -72,12 +88,36 @@ Out of the box, Menu Scores follows six Detroit and Michigan teams, in this defa
 ## Requirements
 
 - macOS 26 (Tahoe) or later
-- Apple silicon or Intel Mac
-- Swift 6.2 toolchain (Xcode 26 or later) to build from source
+- A Mac with Apple silicon (M1 or later)
 
-## Installation
+## Download & Install
 
-### Build from source
+1. Go to the **[latest release](https://github.com/amunaco23/menu-scores/releases/latest)** and download `Menu-Scores-<version>.zip` under **Assets**.
+2. Double-click the zip to unpack it, then drag **Menu Scores.app** into your **Applications** folder.
+3. Open **Menu Scores** from Applications.
+4. The first time, macOS will say it can't verify the developer, because the app isn't notarized by Apple yet. Click **Done**, then go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to Menu Scores. Confirm once, and macOS remembers your choice.
+
+   Prefer Terminal? This clears the download flag in one step:
+
+   ```bash
+   xattr -dr com.apple.quarantine "/Applications/Menu Scores.app"
+   ```
+
+5. That's it. Menu Scores lives only in the menu bar (there's no Dock icon), so you'll see nothing until one of your teams is about to play. To open Settings right away:
+
+   ```bash
+   open "/Applications/Menu Scores.app" --args --open-settings
+   ```
+
+   After that, click the scoreboard in the menu bar whenever it's showing.
+
+**Updating:** download the newest release and replace the app in Applications. Your settings carry over. The version you're running is shown in the bottom-left corner of Settings.
+
+**Uninstalling:** quit from Settings (**Quit Menu Scores**), then move the app to the Trash. To remove its cached logos too, delete `~/Library/Caches/MenuScores`.
+
+## Build from source
+
+Requires Xcode 26 or later, or the Xcode Command Line Tools with the macOS 26 SDK. The build script picks the right SDK automatically.
 
 ```bash
 git clone https://github.com/amunaco23/menu-scores.git
@@ -85,15 +125,7 @@ cd menu-scores
 ./scripts/build-app.sh
 ```
 
-The finished app is written to `dist/Menu Scores.app`. Drag it into `/Applications` and launch it.
-
-> **First launch on a new Mac:** the build is ad-hoc signed. If macOS blocks it, open **System Settings → Privacy & Security** and choose **Open Anyway**.
-
-Menu Scores runs as a menu-bar–only app with no Dock icon. If no game is on, you won't see anything. That's by design. To open Settings on demand, launch it with:
-
-```bash
-open "dist/Menu Scores.app" --args --open-settings
-```
+The script writes the app to `dist/Menu Scores.app` and a ready-to-share `dist/Menu-Scores-<version>.zip`.
 
 ## Architecture
 
@@ -115,10 +147,11 @@ Sources/
 ```
 
 **Highlights**
-- **Swift concurrency throughout.** Every team's scoreboard is fetched in parallel through a `TaskGroup`, inside an `actor` that keeps network and cache state race-free.
+- **Adaptive scheduling.** Each team has its own plan. A small team request finds the next game, a single-event request follows it live, and the app wakes only when something can actually change. One-shot timers with tolerance let macOS batch wake-ups to save energy.
+- **Swift concurrency throughout.** Due teams are fetched in parallel through a `TaskGroup`, inside an `actor` that keeps network and cache state race-free.
+- **No wasted work.** Logos are cached in memory and on disk, resolved logo URLs are remembered, and the menu bar only redraws when the score, logos, or appearance actually change. Changing a layout or animation never touches the network.
 - **Rendered, not laid out.** The menu-bar strip is drawn as a single image, so spacing, logo sizing, and the flip animation are exact on every refresh.
-- **Detroit time.** Schedules are resolved against `America/Detroit`, so late West Coast games land on the right day.
-- **Resilient by default.** Network hiccups, missing logos, or a declined login-item request degrade gracefully and never crash the app.
+- **Resilient by default.** Failed requests back off exponentially (up to 5 minutes) while the last known score stays up. Missing logos or a declined login-item request degrade gracefully and never crash the app.
 
 ### Diagnostic tool
 
@@ -126,8 +159,18 @@ To check what the app would show right now, from the terminal:
 
 ```bash
 swift run MenuScoresDiagnostic
-# LIVE | Tampa Bay Rays 3 – Detroit Tigers 0 | ▲7
+# NEXT_CHECK=1:15:30 PM (in 15s)
+# LIVE | Detroit Red Wings 2 – Boston Bruins 1 | 2nd
 ```
+
+## Releasing
+
+Every release bumps the version in `Resources/Info.plist`:
+
+- `CFBundleShortVersionString`: the user-facing version (`1.1.0`), following [semantic versioning](https://semver.org)
+- `CFBundleVersion`: the build number, which goes up by one with every release
+
+Then run `./scripts/build-app.sh` and attach the generated zip to a GitHub Release tagged `v<version>`.
 
 ## Privacy
 
@@ -143,3 +186,5 @@ Menu Scores has no accounts, analytics, or tracking. It only makes requests for 
 ## Disclaimer
 
 Menu Scores is an independent personal project. It is not affiliated with, endorsed by, or sponsored by ESPN, the NFL, NBA, MLB, NHL, NCAA, or any team. Team names and logos are trademarks of their respective owners. Score data comes from publicly available ESPN endpoints, which may change without notice.
+
+The app icon is an original blackletter **D** set in [UnifrakturMaguntia](https://github.com/google/fonts/tree/main/ofl/unifrakturmaguntia), used under the SIL Open Font License.
