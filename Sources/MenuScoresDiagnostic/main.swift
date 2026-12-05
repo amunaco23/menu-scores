@@ -1,0 +1,21 @@
+import Foundation
+import MenuScoresCore
+
+@main
+struct Diagnostic {
+    static func main() async {
+        let service = ESPNService()
+        let games = await service.games(for: TrackedTeam.defaults)
+        guard let game = games.first else {
+            print("NO_GAME")
+            return
+        }
+        async let awayLogo = service.preferredLogoURL(sport: game.sport, league: game.league, teamID: game.away.team.id, fallback: game.away.team.logo)
+        async let homeLogo = service.preferredLogoURL(sport: game.sport, league: game.league, teamID: game.home.team.id, fallback: game.home.team.logo)
+        let logos = await (awayLogo, homeLogo)
+        let phase = game.phase == .live ? "LIVE" : (game.phase == .final ? "FINAL" : "PREGAME")
+        print("\(phase) | \(game.away.team.displayName) \(game.away.score ?? "-") – \(game.home.team.displayName) \(game.home.score ?? "-") | \(game.compactState)")
+        print("AWAY_LOGO=\(logos.0?.absoluteString ?? "missing")")
+        print("HOME_LOGO=\(logos.1?.absoluteString ?? "missing")")
+    }
+}
