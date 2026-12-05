@@ -33,6 +33,10 @@ public struct TrackedTeam: Codable, Identifiable, Hashable, Sendable {
     ]
 }
 
+public struct SeasonScheduleResponse: Decodable, Sendable {
+    public let events: [ScheduledEvent]
+}
+
 public struct TeamScheduleResponse: Decodable, Sendable {
     public let team: TeamSchedule
 }
@@ -44,6 +48,11 @@ public struct TeamSchedule: Decodable, Sendable {
 public struct ScheduledEvent: Decodable, Sendable {
     public let id: String
     public let date: Date
+
+    public init(id: String, date: Date) {
+        self.id = id
+        self.date = date
+    }
 }
 
 public struct ESPNEvent: Decodable, Equatable, Sendable {

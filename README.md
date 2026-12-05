@@ -147,7 +147,7 @@ Sources/
 ```
 
 **Highlights**
-- **Adaptive scheduling.** Each team has its own plan. A small team request finds the next game, a single-event request follows it live, and the app wakes only when something can actually change. One-shot timers with tolerance let macOS batch wake-ups to save energy.
+- **Adaptive scheduling.** Each team has its own plan. A small team request finds the next game, a single-event request follows it live, and the app wakes only when something can actually change. On launch, wake, and manual refresh, a one-time lookup catches any game already under way. One-shot timers with tolerance let macOS batch wake-ups to save energy.
 - **Swift concurrency throughout.** Due teams are fetched in parallel through a `TaskGroup`, inside an `actor` that keeps network and cache state race-free.
 - **No wasted work.** Logos are cached in memory and on disk, resolved logo URLs are remembered, and the menu bar only redraws when the score, logos, or appearance actually change. Changing a layout or animation never touches the network.
 - **Rendered, not laid out.** The menu-bar strip is drawn as a single image, so spacing, logo sizing, and the flip animation are exact on every refresh.
@@ -161,6 +161,8 @@ To check what the app would show right now, from the terminal:
 swift run MenuScoresDiagnostic
 # NEXT_CHECK=1:15:30 PM (in 15s)
 # LIVE | Detroit Red Wings 2 – Boston Bruins 1 | 2nd
+
+swift run MenuScoresDiagnostic red-wings tigers   # check specific teams
 ```
 
 ## Releasing
