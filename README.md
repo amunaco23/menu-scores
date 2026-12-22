@@ -14,9 +14,9 @@ Built entirely in Swift with AppKit and SwiftUI for macOS Tahoe.
 
 Most score apps want your attention. Menu Scores is designed to need none of it:
 
-- **Invisible until it matters.** No icon cluttering your menu bar on off days. The scoreboard appears 15 minutes before first pitch, puck drop, or kickoff, and disappears about an hour after the final.
+- **Invisible until it matters.** No icon cluttering your menu bar on off days. The matchup and start time appear six hours before a game, turn into a live score when it starts, and disappear about an hour after the final.
 - **One glance, full picture.** Team logos, live score, and the period, quarter, or inning in a single compact strip.
-- **Your priorities, not ours.** When several teams play at once, the app shows a live game before a final and a final before a pregame, and breaks ties using the team order you choose.
+- **Your priorities, not ours.** When several teams play at once, a live score comes first, then a fresh final, then the next matchup, with ties broken by the team order you choose. When a higher-ranked team is 15 minutes from starting, its matchup takes over.
 - **Fast when it counts, idle when it doesn't.** Live games refresh as often as every 10 seconds. On off days the app makes only a few tiny requests an hour.
 
 ## Features
@@ -35,9 +35,9 @@ Most score apps want your attention. Menu Scores is designed to need none of it:
 | NHL | `1st` · `3rd` · `INT` · `OT` · `SO` |
 
 ### Smart game lifecycle
-- **Pregame** — shows the matchup 15 minutes before start time
+- **Upcoming** — shows the matchup and start time from six hours out, like `[logo] @ [logo] · 8:00 PM`, in your Mac's current time zone
 - **Live** — refreshes automatically every 10, 15, 30, or 60 seconds
-- **Final** — keeps the final score up for exactly an hour after the game ends, then disappears on its own
+- **Final** — keeps the final score up for an hour, or for 15 minutes if another of your teams has a game coming up
 
 ### Adaptive refresh engine
 Instead of downloading every league's full scoreboard on a fixed timer, Menu Scores follows each team on its own schedule:
@@ -45,9 +45,9 @@ Instead of downloading every league's full scoreboard on a fixed timer, Menu Sco
 | Team's situation | What the app does |
 | --- | --- |
 | Game live or about to start | Polls that one game at your live refresh rate (~20 KB per check) |
-| Next game later today | Sleeps until 15 minutes before first pitch, puck drop, or tip-off |
+| Next game within six hours | Shows the matchup and checks for time changes every 30 minutes |
 | Game over | Stops polling that game entirely |
-| No game soon | Checks the schedule every 30 minutes to 3 hours |
+| No game soon | Checks the schedule once an hour |
 
 It also pauses while your Mac sleeps and catches up right away on wake. It reconnects instantly when Wi-Fi returns, and backs off on its own if the score service has a hiccup. Games that run past midnight stay on screen until they end.
 
@@ -135,6 +135,7 @@ Menu Scores is a Swift Package with three targets:
 Sources/
 ├── MenuScoresCore/        Platform-agnostic logic
 │   ├── ESPNService.swift      Concurrent scoreboard fetching, game-phase rules, state formatting
+│   ├── GameSelector.swift     Picks which game gets the menu bar
 │   ├── Models.swift           Teams, scoreboard models, display types
 │   └── Preferences.swift      Layouts, animations, persisted settings
 ├── MenuScores/            The macOS app
@@ -147,7 +148,7 @@ Sources/
 ```
 
 **Highlights**
-- **Adaptive scheduling.** Each team has its own plan. A small team request finds the next game, a single-event request follows it live, and the app wakes only when something can actually change. On launch, wake, and manual refresh, a one-time lookup catches any game already under way. One-shot timers with tolerance let macOS batch wake-ups to save energy.
+- **Adaptive scheduling.** Each team has its own plan. An hourly schedule check finds the current or next game, a single-event request follows it live, and the app wakes only when something can actually change. One-shot timers with tolerance let macOS batch wake-ups to save energy.
 - **Swift concurrency throughout.** Due teams are fetched in parallel through a `TaskGroup`, inside an `actor` that keeps network and cache state race-free.
 - **No wasted work.** Logos are cached in memory and on disk, resolved logo URLs are remembered, and the menu bar only redraws when the score, logos, or appearance actually change. Changing a layout or animation never touches the network.
 - **Rendered, not laid out.** The menu-bar strip is drawn as a single image, so spacing, logo sizing, and the flip animation are exact on every refresh.

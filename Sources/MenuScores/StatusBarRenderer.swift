@@ -12,17 +12,24 @@ enum StatusBarRenderer {
     static func render(game: DisplayGame, awayLogo: NSImage?, homeLogo: NSImage?, showState: Bool, layout: ScoreLayout) -> NSImage {
         let logoSize = NSSize(width: 18, height: 18)
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
-        let stateFont = NSFont.systemFont(ofSize: game.sport == "baseball" ? 9.5 : 11.5, weight: .semibold)
+        let stateFont = NSFont.systemFont(ofSize: game.sport == "baseball" && game.phase != .pregame ? 9.5 : 11.5, weight: .semibold)
         let primary = NSColor.labelColor
         let secondary = NSColor.secondaryLabelColor
-        let awayScore = game.phase == .pregame ? "" : (game.away.score ?? "0")
-        let homeScore = game.phase == .pregame ? "" : (game.home.score ?? "0")
-        let matchup = game.phase == .pregame ? "vs" : "–"
+        let awayScore = game.away.score ?? "0"
+        let homeScore = game.home.score ?? "0"
+        let matchup = "–"
         let hasState = showState && !game.compactState.isEmpty
         let separator = game.sport == "baseball" ? "" : "·"
 
         var segments: [Segment]
         switch layout {
+        // The start time is the point of an upcoming game, so it ignores the game-state toggle.
+        case _ where game.phase == .pregame:
+            let teams: [Segment] = [.logo(awayLogo), .text("@", secondary, font), .logo(homeLogo)]
+            let time = Segment.text(game.compactState, primary, stateFont)
+            segments = layout == .stateFirst
+                ? [time, .text("|", secondary, stateFont)] + teams
+                : teams + [.text("·", secondary, stateFont), time]
         case .teamClusters:
             segments = [.logo(awayLogo), .text(awayScore, primary, font), .gap(2), .text(matchup, secondary, font), .gap(2), .logo(homeLogo), .text(homeScore, primary, font)]
             if hasState { segments += [.gap(3), .text(game.compactState, secondary, stateFont)] }
@@ -95,7 +102,9 @@ enum StatusBarRenderer {
             phase: game.phase,
             away: ESPNCompetitor(homeAway: game.away.homeAway, score: away, team: game.away.team),
             home: ESPNCompetitor(homeAway: game.home.homeAway, score: home, team: game.home.team),
-            compactState: game.compactState
+            compactState: game.compactState,
+            startDate: game.startDate,
+            endedAt: game.endedAt
         )
     }
 }

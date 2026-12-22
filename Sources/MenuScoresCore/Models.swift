@@ -45,7 +45,7 @@ public struct TeamSchedule: Decodable, Sendable {
     public let nextEvent: [ScheduledEvent]?
 }
 
-public struct ScheduledEvent: Decodable, Sendable {
+public struct ScheduledEvent: Decodable, Hashable, Sendable {
     public let id: String
     public let date: Date
 
@@ -65,6 +65,7 @@ public struct ESPNEvent: Decodable, Equatable, Sendable {
 
 public struct ESPNCompetition: Decodable, Equatable, Sendable {
     public let competitors: [ESPNCompetitor]
+    public let timeValid: Bool?
 }
 
 public struct ESPNCompetitor: Decodable, Equatable, Sendable {
@@ -128,8 +129,10 @@ public struct DisplayGame: Identifiable, Equatable, Sendable {
     public let away: ESPNCompetitor
     public let home: ESPNCompetitor
     public let compactState: String
+    public let startDate: Date
+    public let endedAt: Date?
 
-    public init(id: String, trackedTeamID: String, priority: Int, sport: String, league: String, phase: GamePhase, away: ESPNCompetitor, home: ESPNCompetitor, compactState: String) {
+    public init(id: String, trackedTeamID: String, priority: Int, sport: String, league: String, phase: GamePhase, away: ESPNCompetitor, home: ESPNCompetitor, compactState: String, startDate: Date, endedAt: Date? = nil) {
         self.id = id
         self.trackedTeamID = trackedTeamID
         self.priority = priority
@@ -139,5 +142,7 @@ public struct DisplayGame: Identifiable, Equatable, Sendable {
         self.away = away
         self.home = home
         self.compactState = compactState
+        self.startDate = startDate
+        self.endedAt = endedAt
     }
 }

@@ -5,28 +5,28 @@ public struct ScoreSnapshot: Sendable {
     public let nextRefresh: Date
 }
 
-/// Tracks each team with two cheap requests instead of polling whole-league scoreboards:
-/// the team endpoint (~20 KB) discovers the next game, and the single-event endpoint (~20 KB)
-/// follows that game. Each team is fetched only when its own schedule says something can change.
-/// ESPN's team endpoint stops listing a game once it starts, so on launch, wake and manual refresh
-/// a one-time lookup finds any game already under way.
+/// Follows each team with a schedule check (hourly) that picks its current or next game, and a
+/// single-event request (~20 KB) that tracks that game. Each team is fetched only when its own
+/// schedule says something can change. ESPN's "next event" pointer drops games in progress and
+/// sometimes skips upcoming ones, so it only supplements the day's scoreboard and team schedule.
 public actor ESPNService {
     private struct TeamState {
-        var eventID: String?
+        var candidates: [ScheduledEvent] = []
+        var finished: Set<ScheduledEvent> = []
+        var tracked: ScheduledEvent?
         var event: ESPNEvent?
         var lingeringFinal: ESPNEvent?
         var nextDiscovery: Date = .distantPast
         var nextEventFetch: Date = .distantPast
         var lastEventFetch: Date = .distantPast
         var failures = 0
-        var checkedForStartedGame = false
     }
 
-    public static let pregameWindow: TimeInterval = 15 * 60
+    public static let upcomingWindow: TimeInterval = 6 * 60 * 60
     public static let finalDisplayWindow: TimeInterval = 60 * 60
     private static let pregameGrace: TimeInterval = 30 * 60
-    private static let discoveryInterval: TimeInterval = 30 * 60
-    private static let distantGameDiscoveryInterval: TimeInterval = 3 * 60 * 60
+    private static let discoveryInterval: TimeInterval = 60 * 60
+    private static let startedGameLookback: TimeInterval = 8 * 60 * 60
     private static let maxBackoff: TimeInterval = 5 * 60
     private static let maxSleep: TimeInterval = 30 * 60
     private static let base = "https://site.api.espn.com/apis/site/v2/sports"
@@ -75,19 +75,14 @@ public actor ESPNService {
         for (priority, team) in teams.enumerated() {
             guard let state = states[team.id] else { continue }
             wake = min(wake, state.nextDiscovery)
-            if state.eventID != nil { wake = min(wake, state.nextEventFetch) }
-            var teamGames: [DisplayGame] = []
+            if state.tracked != nil { wake = min(wake, state.nextEventFetch) }
             for event in [state.event, state.lingeringFinal].compactMap({ $0 }) {
-                guard let (game, expiry) = await displayGame(event: event, tracked: team, priority: priority, now: now) else { continue }
-                teamGames.append(game)
-                if let expiry { wake = min(wake, expiry) }
+                guard let (game, changes) = await displayGame(event: event, tracked: team, priority: priority, now: now) else { continue }
+                games.append(game)
+                for change in changes where change > now { wake = min(wake, change) }
             }
-            if let best = teamGames.min(by: { $0.phase.rawValue < $1.phase.rawValue }) { games.append(best) }
         }
-        games.sort {
-            if $0.phase.rawValue != $1.phase.rawValue { return $0.phase.rawValue < $1.phase.rawValue }
-            return $0.priority < $1.priority
-        }
+        games = GameSelector.ordered(games, now: now)
         return ScoreSnapshot(games: games, nextRefresh: max(wake, now.addingTimeInterval(1)))
     }
 
@@ -117,35 +112,10 @@ public actor ESPNService {
     private func update(_ team: TrackedTeam, liveInterval: TimeInterval, force: Bool, now: Date) async {
         var state = states[team.id] ?? TeamState()
 
-        if force || !state.checkedForStartedGame {
-            do {
-                let startedID = try await findStartedGame(for: team, now: now)
-                state.checkedForStartedGame = true
-                if let startedID, startedID != state.eventID {
-                    if let current = state.event, current.status.type.completed { state.lingeringFinal = current }
-                    state.eventID = startedID
-                    state.event = nil
-                    state.nextEventFetch = .distantPast
-                }
-            } catch {
-                // Leave the flag unset so the next scheduled check tries again.
-            }
-        }
-
-        // Refresh the tracked game first so discovery knows whether it's live before replacing it.
-        await refreshEvent(&state, team: team, liveInterval: liveInterval, force: force, now: now)
-
         if force || now >= state.nextDiscovery {
             do {
-                let next = try await discoverNextEvent(for: team)
-                if let next, next.id != state.eventID, !isActive(state.event, comparedTo: next) {
-                    if let current = state.event, current.status.type.completed { state.lingeringFinal = current }
-                    state.eventID = next.id
-                    state.event = nil
-                    state.nextEventFetch = .distantPast
-                }
-                let untilGame = next.map { $0.date.timeIntervalSince(now) } ?? .infinity
-                state.nextDiscovery = now.addingTimeInterval(untilGame > 24 * 60 * 60 ? Self.distantGameDiscoveryInterval : Self.discoveryInterval)
+                state.candidates = try await findGames(for: team, now: now)
+                state.nextDiscovery = now.addingTimeInterval(Self.discoveryInterval)
                 state.failures = 0
             } catch {
                 state.failures += 1
@@ -153,8 +123,16 @@ public actor ESPNService {
             }
         }
 
-        // Only a game discovery just switched to is due here; the tracked one was refreshed above.
-        await refreshEvent(&state, team: team, liveInterval: liveInterval, force: false, now: now)
+        // When the tracked game turns out to be over, move straight on to the next one.
+        var forceFetch = force
+        for _ in 0..<3 {
+            selectGame(&state, now: now)
+            await refreshEvent(&state, team: team, liveInterval: liveInterval, force: forceFetch, now: now)
+            forceFetch = false
+            guard let tracked = state.tracked, let event = state.event, event.status.type.state == "post" else { break }
+            if event.status.type.completed { state.lingeringFinal = event }
+            state.finished.insert(tracked)
+        }
 
         if let lingering = state.lingeringFinal, now.timeIntervalSince(lingering.date) > 12 * 60 * 60 {
             state.lingeringFinal = nil
@@ -162,11 +140,23 @@ public actor ESPNService {
         states[team.id] = state
     }
 
+    /// Stays on a live game; otherwise tracks one that has already started, then the next upcoming one.
+    private func selectGame(_ state: inout TeamState, now: Date) {
+        if state.event?.status.type.state == "in" { return }
+        let open = state.candidates.filter { !state.finished.contains($0) }
+        let started = open.filter { $0.date <= now && now.timeIntervalSince($0.date) < Self.startedGameLookback }
+        let next = started.max { $0.date < $1.date } ?? open.filter { $0.date > now }.min { $0.date < $1.date }
+        guard next != state.tracked else { return }
+        if next?.id != state.tracked?.id { state.event = nil }
+        state.tracked = next
+        state.nextEventFetch = .distantPast
+    }
+
     private func refreshEvent(_ state: inout TeamState, team: TrackedTeam, liveInterval: TimeInterval, force: Bool, now: Date) async {
         if let event = state.event, event.status.type.state == "in" {
             state.nextEventFetch = min(state.nextEventFetch, state.lastEventFetch.addingTimeInterval(liveInterval))
         }
-        guard let eventID = state.eventID, force || now >= state.nextEventFetch else { return }
+        guard let eventID = state.tracked?.id, force || now >= state.nextEventFetch else { return }
         do {
             let event = try await fetchEvent(id: eventID, for: team)
             if event.status.type.state == "in" { seenLive.insert(event.id) }
@@ -176,22 +166,10 @@ public actor ESPNService {
             state.event = event
             state.lastEventFetch = now
             state.nextEventFetch = nextEventFetch(for: event, liveInterval: liveInterval, now: now)
-            if event.status.type.completed { state.nextDiscovery = min(state.nextDiscovery, now.addingTimeInterval(20 * 60)) }
             state.failures = 0
         } catch {
             state.failures += 1
             state.nextEventFetch = now.addingTimeInterval(backoff(failures: state.failures, liveInterval: liveInterval))
-        }
-    }
-
-    /// A tracked game keeps priority over a newly discovered one while it's live, or while it's
-    /// scheduled no later than the new one (ESPN drops live games from the team's "next event").
-    private func isActive(_ event: ESPNEvent?, comparedTo next: ScheduledEvent) -> Bool {
-        guard let event else { return false }
-        switch event.status.type.state {
-        case "in": return true
-        case "pre": return event.date <= next.date
-        default: return false
         }
     }
 
@@ -200,12 +178,15 @@ public actor ESPNService {
         case "in":
             return now.addingTimeInterval(liveInterval)
         case "pre":
-            let windowStart = event.date.addingTimeInterval(-Self.pregameWindow)
+            // Fetch as the matchup appears, then only often enough to catch a time change until it's imminent.
+            let windowStart = event.date.addingTimeInterval(-Self.upcomingWindow)
             if now < windowStart { return windowStart }
+            let imminent = event.date.addingTimeInterval(-GameSelector.imminentWindow)
+            if now < imminent { return min(imminent, now.addingTimeInterval(Self.maxSleep)) }
             // Past start but not live yet (a late flip on ESPN's side or a delay): keep watching, then ease off.
             return now.addingTimeInterval(now.timeIntervalSince(event.date) > 3 * 60 * 60 ? 15 * 60 : liveInterval)
         default:
-            // Final or postponed: the score won't change, so stop polling. Discovery moves on to the next game.
+            // Final or postponed: the score won't change, so stop polling. The next game takes over.
             return .distantFuture
         }
     }
@@ -216,27 +197,29 @@ public actor ESPNService {
 
     // MARK: - Display rules
 
-    private func displayGame(event: ESPNEvent, tracked: TrackedTeam, priority: Int, now: Date) async -> (DisplayGame, Date?)? {
+    private func displayGame(event: ESPNEvent, tracked: TrackedTeam, priority: Int, now: Date) async -> (DisplayGame, changes: [Date])? {
         guard let competition = event.competitions.first,
               let away = competition.competitors.first(where: { $0.homeAway == "away" }),
               let home = competition.competitors.first(where: { $0.homeAway == "home" }),
               away.team.id == tracked.espnTeamID || home.team.id == tracked.espnTeamID else { return nil }
 
         let phase: GamePhase
-        var expiry: Date?
+        var endedAt: Date?
+        var changes: [Date] = []
         if event.status.type.state == "in" {
             phase = .live
         } else if event.status.type.completed {
-            let endedAt = await endTime(for: event, tracked: tracked, now: now)
-            let hideAt = endedAt.addingTimeInterval(Self.finalDisplayWindow)
+            let ended = await endTime(for: event, tracked: tracked, now: now)
+            let hideAt = ended.addingTimeInterval(Self.finalDisplayWindow)
             guard now < hideAt else { return nil }
             phase = .final
-            expiry = hideAt
+            endedAt = ended
+            changes = [ended.addingTimeInterval(GameSelector.freshFinalWindow), hideAt]
         } else if event.status.type.state == "pre" {
             let untilStart = event.date.timeIntervalSince(now)
-            guard untilStart <= Self.pregameWindow, untilStart >= -Self.pregameGrace else { return nil }
+            guard untilStart <= Self.upcomingWindow, untilStart >= -Self.pregameGrace else { return nil }
             phase = .pregame
-            expiry = event.date.addingTimeInterval(Self.pregameGrace)
+            changes = [event.date.addingTimeInterval(Self.pregameGrace)]
         } else {
             return nil
         }
@@ -250,9 +233,13 @@ public actor ESPNService {
             phase: phase,
             away: away,
             home: home,
-            compactState: Self.compactState(sport: tracked.sport, league: tracked.league, status: event.status, phase: phase)
+            compactState: phase == .pregame
+                ? Self.startTime(event.date, isSet: competition.timeValid ?? true)
+                : Self.compactState(sport: tracked.sport, league: tracked.league, status: event.status, phase: phase),
+            startDate: event.date,
+            endedAt: endedAt
         )
-        return (game, expiry)
+        return (game, changes)
     }
 
     /// When the game ended. Watched games record this as they finish; for games that finished
@@ -273,34 +260,29 @@ public actor ESPNService {
 
     // MARK: - Networking
 
-    private func discoverNextEvent(for team: TrackedTeam) async throws -> ScheduledEvent? {
-        guard let url = URL(string: "\(Self.base)/\(team.sport)/\(team.league)/teams/\(team.espnTeamID)") else { return nil }
-        return try await fetch(TeamScheduleResponse.self, from: url).team.nextEvent?.first
-    }
+    /// Today's scoreboard covers every league, including postseason. Michigan's schedule is added
+    /// because college scoreboards can leave out unranked teams.
+    private func findGames(for team: TrackedTeam, now: Date) async throws -> [ScheduledEvent] {
+        let path = "\(Self.base)/\(team.sport)/\(team.league)"
+        var games: Set<ScheduledEvent> = []
 
-    /// The most recent game that started within the last eight hours (live, or recently final).
-    /// Pro leagues use today's scoreboard; college teams use their season schedule, because the
-    /// default college scoreboard lists only featured and ranked games.
-    private func findStartedGame(for team: TrackedTeam, now: Date) async throws -> String? {
-        var candidates: [ScheduledEvent] = []
-        if team.league.hasPrefix("college") || team.league.hasPrefix("mens-college") {
-            guard let url = URL(string: "\(Self.base)/\(team.sport)/\(team.league)/teams/\(team.espnTeamID)/schedule") else { return nil }
-            candidates = try await fetch(SeasonScheduleResponse.self, from: url).events
-        } else {
-            var days = [Self.dayFormatter.string(from: now)]
-            if Calendar.detroit.component(.hour, from: now) < 6 {
-                days.append(Self.dayFormatter.string(from: now.addingTimeInterval(-24 * 60 * 60)))
-            }
-            for day in days {
-                guard let url = URL(string: "\(Self.base)/\(team.sport)/\(team.league)/scoreboard?dates=\(day)&limit=100") else { continue }
-                let events = try await fetch(TeamFilteredScoreboard.self, from: url).events
-                candidates += events.filter { $0.teamIDs.contains(team.espnTeamID) }.map(\.scheduled)
-            }
+        var days = [Self.dayFormatter.string(from: now)]
+        if Calendar.detroit.component(.hour, from: now) < 6 {
+            days.append(Self.dayFormatter.string(from: now.addingTimeInterval(-24 * 60 * 60)))
         }
-        return candidates
-            .filter { $0.date <= now && now.timeIntervalSince($0.date) < 8 * 60 * 60 }
-            .max { $0.date < $1.date }?
-            .id
+        for day in days {
+            guard let url = URL(string: "\(path)/scoreboard?dates=\(day)&limit=100") else { continue }
+            let events = try await fetch(TeamFilteredScoreboard.self, from: url).events
+            games.formUnion(events.filter { $0.teamIDs.contains(team.espnTeamID) }.map(\.scheduled))
+        }
+        if team.league.contains("college"), let url = URL(string: "\(path)/teams/\(team.espnTeamID)/schedule") {
+            games.formUnion(try await fetch(SeasonScheduleResponse.self, from: url).events)
+        }
+        if let url = URL(string: "\(path)/teams/\(team.espnTeamID)"),
+           let pointer = try? await fetch(TeamScheduleResponse.self, from: url) {
+            games.formUnion(pointer.team.nextEvent ?? [])
+        }
+        return Array(games)
     }
 
     private func fetchEvent(id: String, for team: TrackedTeam) async throws -> ESPNEvent {
@@ -345,8 +327,9 @@ public actor ESPNService {
     public static func compactState(sport: String, league: String, status: ESPNStatus, phase: GamePhase) -> String {
         if phase == .final { return "F" }
         if phase == .pregame { return "" }
+        // Match the status itself: "1st Half" and "2nd Half" also contain "half".
+        if status.type.description.lowercased() == "halftime" { return "HT" }
         let text = (status.type.shortDetail + " " + status.type.detail + " " + status.type.description).lowercased()
-        if text.contains("half") { return "HT" }
         if text.contains("delay") { return "Delay" }
         if text.contains("intermission") { return "INT" }
         if sport == "baseball" {
@@ -368,6 +351,14 @@ public actor ESPNService {
             return status.period <= 4 ? "Q\(max(status.period, 1))" : (status.period == 5 ? "OT" : "\(status.period - 4)OT")
         }
         return status.type.shortDetail
+    }
+
+    /// Start time in the Mac's current time zone and clock style (12- or 24-hour).
+    static func startTime(_ date: Date, isSet: Bool, timeZone: TimeZone = .autoupdatingCurrent, locale: Locale = .autoupdatingCurrent) -> String {
+        guard isSet else { return "TBD" }
+        var style = Date.FormatStyle(date: .omitted, time: .shortened, locale: locale)
+        style.timeZone = timeZone
+        return date.formatted(style)
     }
 
     private static let dayFormatter: DateFormatter = {
